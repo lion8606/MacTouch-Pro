@@ -97,20 +97,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
 
         log("start \(Bundle.main.bundleIdentifier ?? "unbundled") probe=\(probe) settings: \(cfg)")
-        // Input Monitoring applies to new processes only, and a running process never sees the grant:
-        // after a while, let a fresh process try again.
-        // Opening fails as a whole if one matched device cannot be opened (a keyboard interface, say), so
-        // only a missing permission counts as missing.
-        let opened = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        // Check TCC Input Monitoring explicitly BEFORE trusting IOHIDManagerOpen:
+        // On a fresh Mac with no USB touchscreen attached, IOHIDManagerOpen on the touchscreen manager
+        // can return kIOReturnSuccess even without Input Monitoring, which would skip registration
+        // and silently break SMARTDEVIL (which includes a protected keyboard HID collection).
         let imAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
-        if opened != kIOReturnSuccess && imAccess == kIOHIDAccessTypeGranted {
-            log("HID manager open returned \(hex(UInt32(bitPattern: opened))) with Input Monitoring granted; carrying on")
-        }
-        guard opened == kIOReturnSuccess || imAccess == kIOHIDAccessTypeGranted else {
-            log("Input Monitoring missing (open returned \(hex(UInt32(bitPattern: opened)))); enable MacTouch in System Settings > Privacy & Security > Input Monitoring")
-            if imAccess == kIOHIDAccessTypeUnknown { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }
-            Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { _ in restartProcess() }
+        let cgListen = CGPreflightListenEventAccess()
+        let imGranted = (imAccess == kIOHIDAccessTypeGranted) || cgListen
+        guard imGranted else {
+            log("Input Monitoring missing (iohid=\(imAccess.rawValue) cg=\(cgListen)); enable MacTouch in System Settings > Privacy & Security > Input Monitoring")
+            if !args.contains("--no-im-prompt") {
+                _ = CGRequestListenEventAccess()
+                _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            }
+            Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { _ in restartProcess(noIMPrompt: true) }
             return
+        }
+        let opened = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        if opened != kIOReturnSuccess {
+            log("HID manager open returned \(hex(UInt32(bitPattern: opened))) with Input Monitoring granted; carrying on")
         }
         hidOpen = true
         log("Input Monitoring granted; HID manager open")
@@ -195,7 +200,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 1. Device status header
         if !hidOpen {
-            add(menu, "⚠️ 正在等待“输入监控”权限（点击打开系统设置…）", #selector(openInputMonitoringSettings(_:)))
+            add(menu, "⚠️ 正在等待“输入监控”权限（点击申请并打开设置…）", #selector(openInputMonitoringSettings(_:)))
+            add(menu, "提示：如列表未出现，点左下角“+”添加 MacTouch.app", nil)
         } else if !probe && !AXIsProcessTrusted() {
             add(menu, "⚠️ 正在等待“辅助功能”权限（点击打开系统设置…）", #selector(openAccessibilitySettings(_:)))
         } else {
@@ -593,9 +599,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let p = previousCal(id) { setCalibration(p, profile: id) }
     }
     @objc func openInputMonitoringSettings(_ s: NSMenuItem) {
+        _ = CGRequestListenEventAccess()
+        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(u) }
     }
     @objc func openAccessibilitySettings(_ s: NSMenuItem) {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
     }
     @objc func openLog(_ s: NSMenuItem) {

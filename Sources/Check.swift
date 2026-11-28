@@ -57,7 +57,8 @@ func printCheck() -> Never {
               + (connected ? "" : " (not connected)"))
     }
     let im = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
-    print("Input Monitoring: \(im == kIOHIDAccessTypeGranted ? "granted" : im == kIOHIDAccessTypeDenied ? "denied" : "not decided")")
+    let cg = CGPreflightListenEventAccess()
+    print("Input Monitoring: \(im == kIOHIDAccessTypeGranted || cg ? "granted" : im == kIOHIDAccessTypeDenied ? "denied" : "not decided") (iohid=\(im.rawValue), cg=\(cg))")
     print("Accessibility: \(AXIsProcessTrusted() ? "granted" : "missing")")
     print("(run from a terminal, permissions are the terminal's; the log is authoritative)")
     print("settings: \(cfg)")

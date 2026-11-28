@@ -64,11 +64,11 @@ func setStartAtLogin(_ on: Bool) {
 
 /// Starts a fresh MacTouch process in place of this one. Under launchd that is an error exit, which
 /// the launch agent's KeepAlive restarts; a copy opened by hand reopens itself.
-func restartProcess() {
+func restartProcess(noIMPrompt: Bool = false) {
     guard launchJob == nil else { exit(75) }
     let open = NSWorkspace.OpenConfiguration()
     open.createsNewApplicationInstance = true
-    open.arguments = ["--takeover"]
+    open.arguments = noIMPrompt ? ["--takeover", "--no-im-prompt"] : ["--takeover"]
     NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: open) { _, error in
         if let error { log("cannot reopen MacTouch: \(error.localizedDescription)") }
     }
