@@ -3,9 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/MacTouch.app/Contents/Info.plist 2>/dev/null || echo "3.4.0")
 ./build.sh --arch=universal
 ./build/MacTouch.app/Contents/MacOS/MacTouch --self-test
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/MacTouch.app/Contents/Info.plist 2>/dev/null || echo "3.5.0")
 
 STAGE="build/dmg-stage"
 DMG="build/MacTouch-Pro-v${VERSION}-Universal.dmg"
@@ -15,8 +15,8 @@ cp -R "build/MacTouch.app" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 
 cat > "$STAGE/首次安装说明 (First-Time Setup).txt" << 'TXT'
-MacTouch Pro — macOS 外接触摸屏驱动 & Retina HiDPI 高清引擎
-==========================================================
+MacTouch Pro — 外接触摸屏 & 蓝牙键盘触控板原生驱动 & Retina HiDPI 引擎
+======================================================================
 
 【一、安装步骤】
 1. 将「MacTouch.app」拖拽到旁边的「Applications（应用程序）」文件夹中。
@@ -31,7 +31,10 @@ MacTouch Pro — macOS 外接触摸屏驱动 & Retina HiDPI 高清引擎
 （也可直接点击菜单栏第一行的权限提示一键跳转！）
 
 【三、核心功能（默认全开）】
-- 全套 Mac 原生触控板手势：单指/双指 120Hz 惯性滚屏、双指轻点右键、双指无级缩放、
+- 蓝牙键盘触控板原生级驱动（SMARTDEVIL / Hailuck BLE）：1€ 滤波 + 120Hz 输出解抖平滑、
+  右下角物理右键、轻点点按、全键盘与边缘防误触、三指拖移 0.35s 换手接力及全套苹果多指手势
+  （⌥+点击或右键菜单栏图标可一键启停；键盘硬件开关为 Fn + 空格）。
+- 外接触摸屏全套 Mac 原生触控板手势：单指/双指 120Hz 惯性滚屏、双指轻点右键、双指无级缩放、
   双指旋转、双指双击智能缩放、三指轻点查询、三指/四指调度中心与空间切换、
   四指/五指张开显示桌面与捏合打开启动台、右边缘双指轻扫打开通知中心。
 - 一键开启 1080p/2K 副屏 2x Retina HiDPI 超清渲染（支持菜单栏与系统设置双向无闪烁秒切）。

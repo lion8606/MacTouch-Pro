@@ -49,13 +49,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.4.0</string>
+    <string>3.5.0</string>
     <key>CFBundleVersion</key>
-    <string>3.4.0</string>
+    <string>3.5.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>MacTouch 需要输入监控权限以读取外接触摸屏和蓝牙键盘触控板的原始多点触控数据。</string>
     <key>LSUIElement</key>
     <true/>
 </dict>

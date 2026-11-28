@@ -10,7 +10,7 @@ BIN="$APP/Contents/MacOS/MacTouch"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/MacTouch.log"
 
-"$DIR/build.sh"
+"$DIR/build.sh" --arch=universal
 if [[ " $* " == *" --help "* ]]; then "$DIR/build/MacTouch.app/Contents/MacOS/MacTouch" --help; exit 0; fi
 "$DIR/build/MacTouch.app/Contents/MacOS/MacTouch" "$@" --check >/dev/null || { echo "invalid options: $*" >&2; exit 2; }
 

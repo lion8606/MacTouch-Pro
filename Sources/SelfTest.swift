@@ -76,6 +76,56 @@ func runSelfTest() -> Never {
     let sq = [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0), CGPoint(x: 100, y: 100), CGPoint(x: 0, y: 100)]
     expect(abs(meanRadius(sq, around: CGPoint(x: 50, y: 50)) - hypot(50, 50)) < 1e-9, "meanRadius of 4-finger spread")
 
+    // SMARTDEVIL Bluetooth trackpad Report ID 5 binary layout & clickpad geometry checks.
+    // Slot 0: active (tip=1, conf=1, tid=1 -> flags=0x07), rawX=1200 (0x4B0), rawY=200 (0x0C8) -> inverted Y=696
+    // Slot 1: inactive (tip=0, conf=1, tid=2 -> flags=0x0A), must be ignored
+    // scanTime = 0x0064 (100 = 10.0ms), btns = 0x01 (btn1=true, btn2=false)
+    let btSample: [UInt8] = [
+        0x05,
+        0x07, 0xB0, 0x84, 0x0C,
+        0x0A, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x64, 0x00,
+        0x01,
+    ]
+    if let parsed = BluetoothTrackpadEngine.parseTouchFrame(array: btSample, invertX: false, invertY: true) {
+        expect(parsed.fingers.count == 1, "SMARTDEVIL inactive slot (tip=0, conf=1) ignored")
+        expect(parsed.fingers.first?.id == 1, "SMARTDEVIL transducer ID unpacked")
+        expect(abs((parsed.fingers.first?.x ?? -1) - 1200.0) < 1e-9, "SMARTDEVIL 12-bit rawX unpacked")
+        expect(abs((parsed.fingers.first?.y ?? -1) - (896.0 - 200.0)) < 1e-9, "SMARTDEVIL bottom-to-top rawY inverted")
+        expect(parsed.scanTime == 100 && parsed.btn1 && !parsed.btn2, "SMARTDEVIL scanTime & clickpad button unpacked")
+        expect(BluetoothTrackpadEngine.isBottomRightClickZone(x: parsed.fingers[0].x, y: parsed.fingers[0].y),
+               "SMARTDEVIL bottom-right clickpad corner detected as right-click zone")
+        expect(!BluetoothTrackpadEngine.isBottomRightClickZone(x: 400.0, y: 700.0),
+               "SMARTDEVIL bottom-left clickpad corner stays left-click")
+    } else {
+        expect(false, "SMARTDEVIL valid Report ID 5 parsed")
+    }
+    expect(BluetoothTrackpadEngine.parseTouchFrame(array: [0x01] + [UInt8](repeating: 0, count: 19)) == nil,
+           "SMARTDEVIL keyboard Report ID 1 not parsed as touch frame")
+    let wrapDT = BluetoothTrackpadEngine.hardwareDeltaSeconds(prevScanTime: 65500, scanTime: 64, wallDT: 0.012)
+    expect(abs(wrapDT - 0.01) < 1e-6, "SMARTDEVIL 16-bit scanTime wraparound computes exact 10ms dt")
+
+    // One-Euro filter attenuates high-frequency quantization jitter while tracking fast moves cleanly.
+    var filt = OneEuroFilter2D(minCutoff: 3.2, beta: 0.08, dCutoff: 1.5)
+    filt.reset(to: (50.0, 30.0))
+    var jitterMax = 0.0
+    for i in 0..<20 {
+        let noisyX = 50.0 + (i % 2 == 0 ? 0.07 : -0.07)
+        let out = filt.filter(x: noisyX, y: 30.0, dt: 0.01)
+        jitterMax = max(jitterMax, abs(out.x - 50.0))
+    }
+    expect(jitterMax < 0.04, "OneEuroFilter attenuates quantization jitter: max=\(jitterMax)")
+    // Continuous Apple acceleration curve rises monotonically without kinks.
+    let speeds = [0.0, 5.0, 15.0, 40.0, 80.0, 150.0, 250.0]
+    let gains = speeds.map { BluetoothTrackpadEngine.appleAccelerationFactor(speedMMPerSec: $0) }
+    expect(zip(gains, gains.dropFirst()).allSatisfy { $0 < $1 }, "Apple acceleration curve rises strictly monotonically")
+    expect(gains.first! >= 0.35 && gains.last! <= 4.0, "Apple acceleration gain bounds sane")
+    expect(BluetoothTrackpadEngine.isOuterEdgeZone(mmX: 3.0) && BluetoothTrackpadEngine.isOuterEdgeZone(mmX: 100.0),
+           "Outer 7.5mm left/right strips detected for palm rejection")
+    expect(!BluetoothTrackpadEngine.isOuterEdgeZone(mmX: 52.0), "Center of trackpad not flagged as outer edge")
+
     // Report layouts against their recorded samples.
     for k in knownControllers {
         guard let raw = k.raw else { continue }

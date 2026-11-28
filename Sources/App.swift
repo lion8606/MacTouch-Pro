@@ -8,33 +8,67 @@ func refreshStatusIcon() { (NSApp.delegate as? AppDelegate)?.updateIcon() }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
+    var statusMenu: NSMenu!
     var lastApp: NSRunningApplication?   // the app in front before the menu opened
     var axTimer: Timer?
+    var appNapActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        appNapActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Active HID touchscreen and Bluetooth trackpad driver"
+        )
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        item.menu = menu
+        statusMenu = menu
+        if let btn = item.button {
+            btn.target = self
+            btn.action = #selector(statusItemClicked(_:))
+            btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        }
         startHID()
         // Put the keyboard back after display changes settle, after wake and unlock (which re-centre it),
         // and at launch. Later passes catch late moves.
-        CGDisplayRegisterReconfigurationCallback({ _, _, _ in scheduleRestore([3, 8], "display change") }, nil)
+        CGDisplayRegisterReconfigurationCallback({ _, _, _ in
+            scheduleRestore([3, 8], "display change")
+            DispatchQueue.main.async { btTrackpad.syncEnvironmentFromMain() }
+        }, nil)
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in
-            screenLocked = true; log("screen locked")
+            screenLocked = true; endGesture(); btTrackpad.cancelActiveState(); log("screen locked")
         }
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in
-            screenLocked = false; log("screen unlocked"); scheduleRestore([1, 3, 8], "unlock")
+            screenLocked = false; btTrackpad.syncEnvironmentFromMain(); btTrackpad.checkDeviceHealth(); log("screen unlocked"); scheduleRestore([1, 3, 8], "unlock")
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            endGesture(); btTrackpad.cancelActiveState()
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
-            scheduleRestore([3, 8], "wake")
+            btTrackpad.syncEnvironmentFromMain(); btTrackpad.checkDeviceHealth(); scheduleRestore([3, 8], "wake")
         }
         scheduleRestore([2], "launch")
         // Panels move when dragged (remembered right after each drag); this catches anything else.
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in rememberKeyboard() }.tolerance = 5
         updateIcon()
+    }
+
+    @objc func statusItemClicked(_ sender: NSStatusBarButton) {
+        let ev = NSApp.currentEvent
+        let isQuickToggle = ev?.type == .rightMouseDown || (ev?.modifierFlags.contains(.option) ?? false)
+        if isQuickToggle {
+            btTrackpad.updateConfig { $0.enabled.toggle() }
+            log("bt trackpad: quick toggled enabled=\(btTrackpad.config.enabled)")
+            updateIcon()
+            return
+        }
+        item.menu = statusMenu
+        item.button?.performClick(nil)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        item.menu = nil
     }
 
     func startHID() {
@@ -55,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             let before = devices.values.map { $0.display }
             refreshDisplays()
+            btTrackpad.syncEnvironmentFromMain()
+            btTrackpad.checkDeviceHealth()
             if devices.values.map({ $0.display }) != before { self?.updateIcon() }
             keyboardFollowTouchscreens()
         }.tolerance = 1
@@ -66,45 +102,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Opening fails as a whole if one matched device cannot be opened (a keyboard interface, say), so
         // only a missing permission counts as missing.
         let opened = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        if opened != kIOReturnSuccess && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted {
+        let imAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
+        if opened != kIOReturnSuccess && imAccess == kIOHIDAccessTypeGranted {
             log("HID manager open returned \(hex(UInt32(bitPattern: opened))) with Input Monitoring granted; carrying on")
         }
-        guard opened == kIOReturnSuccess || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
+        guard opened == kIOReturnSuccess || imAccess == kIOHIDAccessTypeGranted else {
             log("Input Monitoring missing (open returned \(hex(UInt32(bitPattern: opened)))); enable MacTouch in System Settings > Privacy & Security > Input Monitoring")
-            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            if imAccess == kIOHIDAccessTypeUnknown { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }
             Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { _ in restartProcess() }
             return
         }
         hidOpen = true
         log("Input Monitoring granted; HID manager open")
+        btTrackpad.onStatusChanged = { [weak self] in self?.updateIcon() }
+        btTrackpad.start()
         // Accessibility applies to the running process.
         if !probe && !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) {
             log("Accessibility missing; enable MacTouch in System Settings > Privacy & Security > Accessibility")
             axTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
                 guard AXIsProcessTrusted() else { return }
-                t.invalidate(); log("Accessibility granted"); startEventTap(); self?.updateIcon()
+                t.invalidate(); log("Accessibility granted"); startEventTap(); btTrackpad.syncEnvironmentFromMain(); self?.updateIcon()
             }
-        } else if !probe { startEventTap() }
-        log("ready; touchscreens: " + (touchDevices().map { "\($0.label) (\($0.role.label))" }.joined(separator: ", ")).ifEmpty("none"))
+        } else if !probe {
+            startEventTap()
+            btTrackpad.syncEnvironmentFromMain()
+        }
+        log("ready; touchscreens: " + (touchDevices().map { "\($0.label) (\($0.role.label))" }.joined(separator: ", ")).ifEmpty("none")
+            + "; bt trackpad: " + (btTrackpad.isConnected ? BluetoothTrackpadEngine.productName : "waiting"))
     }
 
-    // One line per connected touchscreen.
+    // Concise one-line status per device (Bluetooth trackpad + touchscreens).
     var statusLines: [String] {
         if !hidOpen { return ["正在等待“输入监控”权限（点击前往系统设置开启…）"] }
         if !probe && !AXIsProcessTrusted() { return ["正在等待“辅助功能”权限（点击前往系统设置开启…）"] }
-        if touchDevices().isEmpty { return ["未连接触摸屏"] }
-        if cfg.paused { return ["触控已暂停"] }
-        if probe { return ["探测模式：仅记录日志"] }
-        return touchDevices().map { t in
-            if let d = t.display {
-                // Came up as a mouse, but has a multi-touch mode (the CX158): power-cycling may bring it.
-                let hint = t.couldBeMultiTouch ? "（当前单点模式；拔掉电源等待 15 秒重插可恢复多点触控）" : ""
-                return "触控已就绪：\(t.name) → \(displayName(d))" + hint
+        var lines: [String] = []
+        if btTrackpad.isConnected {
+            if !btTrackpad.config.enabled {
+                lines.append("⏸ 蓝牙触控板：\(BluetoothTrackpadEngine.productName)（已暂停）")
+            } else if probe {
+                lines.append("● 蓝牙触控板：\(BluetoothTrackpadEngine.productName)（探测模式）")
+            } else {
+                lines.append("● 蓝牙触控板：\(BluetoothTrackpadEngine.productName)（已就绪）")
             }
-            if pairing.device === t { return "\(t.name)：请点击屏幕上的橙色靶心完成配对" }
-            return t.role == .singleTouch ? "\(t.name)：尚未配对显示器（触摸屏设备 ▸ 配对显示器…）"
-                                          : "\(t.name)：未找到对应显示器，暂作用于主屏幕"
+        } else {
+            lines.append("○ 蓝牙触控板：未连接")
         }
+        if touchDevices().isEmpty {
+            lines.append("○ 外接触摸屏：未连接")
+        } else if cfg.paused {
+            lines.append("⏸ 外接触摸屏：已暂停")
+        } else if probe {
+            lines.append("● 外接触摸屏：探测模式")
+        } else {
+            lines += touchDevices().map { t in
+                if let d = t.display {
+                    let hint = t.couldBeMultiTouch ? "（单点模式，重插电源可恢复多点）" : ""
+                    return "● 触摸屏：\(t.name) → \(displayName(d))" + hint
+                }
+                if pairing.device === t { return "○ 触摸屏：\(t.name)（请点击橙色靶心配对）" }
+                return t.role == .singleTouch ? "○ 触摸屏：\(t.name)（尚未配对显示器）"
+                                              : "● 触摸屏：\(t.name) → 主屏幕"
+            }
+        }
+        return lines
     }
     var status: String { statusLines.joined(separator: "；") }
 
@@ -115,11 +175,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateIcon() {
-        let ok = statusLines.contains { $0.hasPrefix("触控已就绪") }
+        let ok = statusLines.contains { $0.hasPrefix("● ") }
         let img = NSImage(systemSymbolName: ok ? "hand.point.up.left" : "hand.raised.slash", accessibilityDescription: "MacTouch")
         img?.isTemplate = true
         item?.button?.image = img
-        item?.button?.toolTip = "MacTouch：" + status
+        item?.button?.toolTip = "MacTouch：" + status + "（⌥+点击或右键图标可快速开关蓝牙触控板）"
     }
 
     // MARK: menu
@@ -132,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         updateIcon()
+
+        // 1. Device status header
         if !hidOpen {
             add(menu, "⚠️ 正在等待“输入监控”权限（点击打开系统设置…）", #selector(openInputMonitoringSettings(_:)))
         } else if !probe && !AXIsProcessTrusted() {
@@ -139,37 +201,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             for line in statusLines { add(menu, line, nil) }
         }
+
+        // 2. Bluetooth Trackpad section
         menu.addItem(.separator())
-        add(menu, "暂停触控", #selector(toggle(_:)), on: cfg.paused, obj: "paused")
-        add(menu, "触控后归位鼠标指针", #selector(toggle(_:)), on: cfg.returnPointer, obj: ["returnPointer"])
+        add(menu, "启用蓝牙触控板", #selector(toggleBT(_:)), on: btTrackpad.config.enabled, obj: "enabled")
+        bluetoothTrackpadItems(menu)
+
+        // 3. External Touchscreen section (compact when unplugged, quick actions surface when connected)
         menu.addItem(.separator())
-        // Screen settings act on the screen touched last; with several connected, its name says which.
+        let hasTouch = hidOpen && !touchDevices().isEmpty
+        if hasTouch {
+            add(menu, "启用外接触摸屏", #selector(toggle(_:)), on: !cfg.paused, obj: "paused")
+            touchToolsMenu(menu)
+        }
+        touchscreenSettingsMenu(menu, hasTouch: hasTouch)
+
+        // 4. Shared app rule (applies to both trackpad & touchscreen pinch-zoom)
+        appList(menu, "使用快捷键缩放的应用", "zoomKeyApps", cfg.zoomKeyApps, "在这些应用中，双指捏合发送 ⌘+ / ⌘− 缩放：")
+
+        // 5. System & exit footer
+        menu.addItem(.separator())
+        startAtLoginItem(menu)
+        moreItems(menu)
+        add(menu, "退出 MacTouch", #selector(quit(_:)), key: "q")
+    }
+
+    func touchToolsMenu(_ menu: NSMenu) {
+        let sub = NSMenu(); sub.autoenablesItems = false
+        add(sub, sketch.active && !sketch.overlay ? "关闭全屏白板" : "全屏白板…", #selector(toggleBoard(_:)))
+        add(sub, sketch.active && sketch.overlay ? "停止屏幕批注" : "屏幕画笔批注…", #selector(toggleOverlay(_:)))
+        add(sub, piano.active ? "关闭触控乐器" : "触控乐器…", #selector(togglePiano(_:)))
+        menu.addItem(withTitle: "触控工具（白板 / 批注 / 乐器）", action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    func touchscreenSettingsMenu(_ menu: NSMenu, hasTouch: Bool) {
         let mp = menuProfile, p = mp.flatMap { screens[$0] } ?? [:]
         let suffix = touchDevices().count > 1 ? "（\(mp.map(profileName) ?? "?")）" : ""
         let multi = touchDevices().contains { $0.role == .multiTouch && $0.mode != .single } || touchDevices().isEmpty
-        let only = multi ? "" : "（仅多点触控屏可用）"
         let curHiDPI = p["hidpi"] as? String ?? cfg.hidpi
-        choices(menu, "Retina 高清缩放 (HiDPI)" + suffix, "hidpi", curHiDPI, hiDPIPresets.map { ($0.label, $0.key) }, profile: mp)
-        trackpadItems(menu, mp, p, suffix, multi: multi, only: only)
-        keyboardItems(menu)
-        add(menu, "窗口边缘触控缩放", #selector(toggleEdge(_:)), on: cfg.edge > 0)
-        ringColors(menu)
-        menu.addItem(.separator())
-        appList(menu, "单指直接拖拽的应用", "dragApps", cfg.dragApps, "在这些应用中，单指移动始终执行拖拽而非滚屏：")
-        appList(menu, "使用快捷键缩放的应用", "zoomKeyApps", cfg.zoomKeyApps, "在这些应用中，双指捏合发送 ⌘+ / ⌘− 缩放：")
-        menu.addItem(.separator())
-        let canTouch = hidOpen && !touchDevices().isEmpty
-        add(menu, piano.active ? "关闭触控乐器" : "触控乐器…", #selector(togglePiano(_:)), enabled: canTouch)
-        add(menu, sketch.active && !sketch.overlay ? "关闭全屏白板" : "全屏白板…", #selector(toggleBoard(_:)), enabled: canTouch)
-        add(menu, sketch.active && sketch.overlay ? "停止屏幕批注" : "屏幕画笔批注…", #selector(toggleOverlay(_:)), enabled: canTouch)
-        menu.addItem(.separator())
-        calibrationItems(menu, mp, suffix)
-        touchscreens(menu)
-        menu.addItem(.separator())
-        startAtLoginItem(menu)
-        add(menu, "查看运行日志", #selector(openLog(_:)))
-        add(menu, "GitHub 项目主页", #selector(openRepo(_:)))
-        add(menu, "退出 MacTouch", #selector(quit(_:)), key: "q")
+
+        let sub = NSMenu(); sub.autoenablesItems = false
+        if !hasTouch {
+            add(sub, "启用外接触摸屏", #selector(toggle(_:)), on: !cfg.paused, obj: "paused")
+            sub.addItem(.separator())
+        }
+        touchscreens(sub)
+        calibrationSubmenu(sub, mp, suffix)
+        choices(sub, "Retina 高清缩放 (HiDPI)" + suffix, "hidpi", curHiDPI, hiDPIPresets.map { ($0.label, $0.key) }, profile: mp)
+        sub.addItem(.separator())
+        touchscreenGesturesMenu(sub, mp, p, suffix, multi: multi)
+        keyboardItems(sub)
+        sub.addItem(.separator())
+        add(sub, "触控后归位鼠标指针", #selector(toggle(_:)), on: cfg.returnPointer, obj: ["returnPointer"])
+        add(sub, "窗口边缘触控缩放", #selector(toggleEdge(_:)), on: cfg.edge > 0)
+        ringColors(sub)
+        appList(sub, "单指直接拖拽的应用", "dragApps", cfg.dragApps, "在这些应用中，单指移动始终执行拖拽而非滚屏：")
+
+        menu.addItem(withTitle: "外接触摸屏设置", action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    func calibrationSubmenu(_ menu: NSMenu, _ id: String?, _ suffix: String) {
+        let sub = NSMenu(); sub.autoenablesItems = false
+        calibrationItems(sub, id, suffix)
+        menu.addItem(withTitle: "触控校准" + suffix, action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    func moreItems(_ menu: NSMenu) {
+        let sub = NSMenu(); sub.autoenablesItems = false
+        add(sub, "查看运行日志", #selector(openLog(_:)))
+        add(sub, "GitHub 项目主页", #selector(openRepo(_:)))
+        menu.addItem(withTitle: "日志与关于", action: nil, keyEquivalent: "").submenu = sub
     }
 
     @discardableResult
@@ -197,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func calibrationItems(_ menu: NSMenu, _ id: String?, _ suffix: String) {
         let connected = touchDevices().contains { $0.profile == id && ($0.role == .multiTouch || $0.driven && $0.display != nil) }
         let cal = calibration(id)
-        add(menu, "触控校准…" + suffix, #selector(calibrate(_:)), obj: id as Any, enabled: hidOpen && connected)
+        add(menu, "开始触控校准…" + suffix, #selector(calibrate(_:)), obj: id as Any, enabled: hidOpen && connected)
         add(menu, "撤销上次校准", #selector(undoCalibration(_:)), obj: id as Any, enabled: previousCal(id).map { $0 != cal } ?? false)
         add(menu, "重置校准数据", #selector(resetCalibration(_:)), obj: id as Any, enabled: cal != identityCal)
     }
@@ -227,28 +328,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = s
         }
         if screens.isEmpty { add(sub, "（暂无设备：请连接触摸屏）", nil) }
-        menu.addItem(withTitle: "触摸屏设备管理", action: nil, keyEquivalent: "").submenu = sub
+        menu.addItem(withTitle: "设备与显示器配对管理", action: nil, keyEquivalent: "").submenu = sub
     }
 
-    func trackpadItems(_ menu: NSMenu, _ mp: String?, _ p: [String: Any], _ suffix: String, multi: Bool, only: String) {
-        // Core everyday trackpad gestures directly visible at top level + full sub-panels matching macOS Trackpad Settings
-        add(menu, "单指滑动滚屏（自然方向）" + suffix, #selector(toggle(_:)), on: p["oneFingerScroll"] as? Bool ?? cfg.oneFingerScroll,
-            obj: ["oneFingerScroll", mp as Any])
-        add(menu, "双指轻点辅助点按（右键）" + only, #selector(toggle(_:)), on: cfg.twoFingerTap, obj: ["twoFingerTap"], enabled: multi)
-        add(menu, "三指轻点查询与数据检测器" + only, #selector(toggle(_:)), on: cfg.threeFingerTap, obj: ["threeFingerTap"], enabled: multi)
-
+    func touchscreenGesturesMenu(_ menu: NSMenu, _ mp: String?, _ p: [String: Any], _ suffix: String, multi: Bool) {
         let sub = NSMenu(); sub.autoenablesItems = false
-        add(sub, "── 光标与点按 ──", nil)
+        add(sub, "单指滑动滚屏（自然方向）" + suffix, #selector(toggle(_:)), on: p["oneFingerScroll"] as? Bool ?? cfg.oneFingerScroll,
+            obj: ["oneFingerScroll", mp as Any])
         add(sub, "双指轻点辅助点按（右键）", #selector(toggle(_:)), on: cfg.twoFingerTap, obj: ["twoFingerTap"], enabled: multi)
         add(sub, "三指轻点查询与数据检测器 (⌃⌘D)", #selector(toggle(_:)), on: cfg.threeFingerTap, obj: ["threeFingerTap"], enabled: multi)
-        add(sub, "三指拖移窗口与选区（开启后桌面切换用四指）", #selector(toggle(_:)), on: cfg.threeFingerDrag, obj: ["threeFingerDrag"], enabled: multi)
+        add(sub, "三指拖移窗口与选区（开启后切桌面用四指）", #selector(toggle(_:)), on: cfg.threeFingerDrag, obj: ["threeFingerDrag"], enabled: multi)
         choices(sub, "单指长按触发右键时间" + suffix, "hold", p["hold"] as? Double ?? cfg.hold,
                 [0.4, 0.5, 0.6, 0.8, 1.0].map { (String(format: "%.1f 秒", $0), $0) }, profile: mp)
 
         sub.addItem(.separator())
-        add(sub, "── 滚动与缩放 ──", nil)
-        add(sub, "单指滑动滚屏（双指滑动始终可用）" + suffix, #selector(toggle(_:)), on: p["oneFingerScroll"] as? Bool ?? cfg.oneFingerScroll,
-            obj: ["oneFingerScroll", mp as Any])
         add(sub, "反转滚动方向（传统滚轮方向）", #selector(toggle(_:)), on: cfg.invertScroll, obj: ["invertScroll"])
         choices(sub, "双指捏合放大或缩小", "zoom", cfg.zoom, [("触控板原生无级缩放", "gesture"), ("快捷键 ⌘+ / ⌘−", "keys"), ("关闭", "off")]).isEnabled = multi
         add(sub, "双指轻点两下智能缩放 (Smart Zoom)", #selector(toggle(_:)), on: cfg.smartZoom, obj: ["smartZoom"], enabled: multi)
@@ -257,13 +350,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choices(sub, "滚动惯性", "momentum", cfg.momentum, [("默认顺滑 (iOS/触控板级)", 0.998), ("较短收停", 0.995), ("关闭惯性", 0.0)])
 
         sub.addItem(.separator())
-        add(sub, "── 更多手势 ──", nil)
         choices(sub, "调度中心 / App Exposé / 切换桌面空间", "swipes", cfg.swipes,
                 [("三指或四指滑动", "3"), ("仅四指滑动", "4"), ("关闭", "off")]).isEnabled = multi
         add(sub, "四指/五指张开显示桌面 · 捏合打开启动台", #selector(toggle(_:)), on: cfg.fourFingerPinch, obj: ["fourFingerPinch"], enabled: multi)
         add(sub, "双指从屏幕右边缘向左轻扫打开通知中心", #selector(toggle(_:)), on: cfg.rightEdgeNC, obj: ["rightEdgeNC"], enabled: multi)
 
-        menu.addItem(withTitle: "Mac 触控板全套手势设置", action: nil, keyEquivalent: "").submenu = sub
+        menu.addItem(withTitle: "触摸屏手势设置", action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    func bluetoothTrackpadItems(_ menu: NSMenu) {
+        let c = btTrackpad.config
+        let sub = NSMenu(); sub.autoenablesItems = false
+
+        add(sub, "轻点来点按（单指左键 / 双指右键）", #selector(toggleBT(_:)), on: c.tapToClick, obj: "tapToClick")
+        add(sub, "右下角物理按压触发右键", #selector(toggleBT(_:)), on: c.cornerRightClick, obj: "cornerRightClick")
+        add(sub, "自然滚动方向", #selector(toggleBT(_:)), on: c.naturalScroll, obj: "naturalScroll")
+        add(sub, "打字防误触", #selector(toggleBT(_:)), on: c.palmRejection, obj: "palmRejection")
+
+        sub.addItem(.separator())
+        let gestures = NSMenu(); gestures.autoenablesItems = false
+        add(gestures, "双指捏合缩放", #selector(toggleBT(_:)), on: c.pinchToZoom, obj: "pinchToZoom")
+        add(gestures, "双指轻点两下智能缩放 (Smart Zoom)", #selector(toggleBT(_:)), on: c.smartZoom, obj: "smartZoom")
+        add(gestures, "双指旋转手势 (Rotate)", #selector(toggleBT(_:)), on: c.rotateGesture, obj: "rotateGesture")
+        add(gestures, "右边缘双指轻扫打开通知中心", #selector(toggleBT(_:)), on: c.rightEdgeNC, obj: "rightEdgeNC")
+        gestures.addItem(.separator())
+        add(gestures, "三指轻点查询与数据检测器 (⌃⌘D)", #selector(toggleBT(_:)), on: c.threeFingerTap, obj: "threeFingerTap")
+        add(gestures, "三指拖移窗口与选区（开启后切桌面用四指）", #selector(toggleBT(_:)), on: c.threeFingerDrag, obj: "threeFingerDrag")
+        add(gestures, "三指/四指桌面与调度中心手势", #selector(toggleBT(_:)), on: c.multiFingerGestures, obj: "multiFingerGestures")
+        sub.addItem(withTitle: "多指手势开关", action: nil, keyEquivalent: "").submenu = gestures
+
+        btChoices(sub, "指针移动速度", "pointerSpeed", c.pointerSpeed,
+                  [("较慢 (0.7×)", 0.7), ("标准 (1.0×)", 1.0), ("较快 (1.35×)", 1.35), ("极快 (1.75×)", 1.75)])
+        btChoices(sub, "滚动速度", "scrollSpeed", c.scrollSpeed,
+                  [("较慢 (0.7×)", 0.7), ("标准 (1.0×)", 1.0), ("较快 (1.45×)", 1.45)])
+        btChoices(sub, "滚动惯性", "momentum", c.momentum,
+                  [("苹果原生顺滑", 0.9978), ("较短收停", 0.9945), ("关闭惯性", 0.0)])
+
+        sub.addItem(.separator())
+        add(sub, "恢复苹果触控板默认设置", #selector(resetBTDefaults(_:)))
+        add(sub, "硬件开关提示：按键盘 Fn + 空格", nil)
+
+        menu.addItem(withTitle: "蓝牙触控板设置", action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    func btChoices(_ menu: NSMenu, _ title: String, _ key: String, _ current: Double, _ opts: [(String, Double)]) {
+        let sub = NSMenu(); sub.autoenablesItems = false
+        for (label, v) in opts {
+            add(sub, label, #selector(chooseBT(_:)), on: abs(current - v) < 0.002, obj: [key, v] as [Any])
+        }
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+    }
+
+    @objc func toggleBT(_ s: NSMenuItem) {
+        guard let key = s.representedObject as? String else { return }
+        btTrackpad.updateConfig { c in
+            switch key {
+            case "enabled": c.enabled.toggle()
+            case "tapToClick": c.tapToClick.toggle()
+            case "cornerRightClick": c.cornerRightClick.toggle()
+            case "naturalScroll": c.naturalScroll.toggle()
+            case "pinchToZoom": c.pinchToZoom.toggle()
+            case "rotateGesture": c.rotateGesture.toggle()
+            case "smartZoom": c.smartZoom.toggle()
+            case "rightEdgeNC": c.rightEdgeNC.toggle()
+            case "threeFingerTap": c.threeFingerTap.toggle()
+            case "threeFingerDrag": c.threeFingerDrag.toggle()
+            case "multiFingerGestures": c.multiFingerGestures.toggle()
+            case "palmRejection": c.palmRejection.toggle()
+            default: break
+            }
+        }
+        log("bt trackpad: toggled \(key)")
+    }
+
+    @objc func chooseBT(_ s: NSMenuItem) {
+        guard let kv = s.representedObject as? [Any], let key = kv[0] as? String, let val = kv[1] as? Double else { return }
+        btTrackpad.updateConfig { c in
+            switch key {
+            case "pointerSpeed": c.pointerSpeed = val
+            case "scrollSpeed": c.scrollSpeed = val
+            case "momentum": c.momentum = val
+            default: break
+            }
+        }
+        log("bt trackpad: set \(key) = \(val)")
+    }
+
+    @objc func resetBTDefaults(_ s: NSMenuItem) {
+        btTrackpad.resetToAppleDefaults()
+        log("bt trackpad: reset to Apple defaults")
     }
 
     func keyboardItems(_ menu: NSMenu) {
@@ -366,6 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setSetting(key, kv[1], profile: id)
         if key == "hidpi" { hidpi.reconcile(explicitChange: true) }
         if key.hasPrefix("piano") { piano.settingsChanged() }
+        if key == "zoom" || key == "zoomScale" { btTrackpad.syncEnvironmentFromMain() }
     }
     @objc func pairScreen(_ s: NSMenuItem) {
         guard let id = s.representedObject as? String, let t = devices.values.first(where: { $0.profile == id }) else { return }
@@ -399,11 +575,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let kv = s.representedObject as? [String] else { return }
         let list = kv[0] == "dragApps" ? cfg.dragApps : cfg.zoomKeyApps
         setSetting(kv[0], list + [kv[1]])
+        if kv[0] == "zoomKeyApps" { btTrackpad.syncEnvironmentFromMain() }
     }
     @objc func removeApp(_ s: NSMenuItem) {
         guard let kv = s.representedObject as? [String] else { return }
         let list = kv[0] == "dragApps" ? cfg.dragApps : cfg.zoomKeyApps
         setSetting(kv[0], list.filter { $0 != kv[1] })
+        if kv[0] == "zoomKeyApps" { btTrackpad.syncEnvironmentFromMain() }
     }
     @objc func calibrate(_ s: NSMenuItem) {   // on the screen whose profile the item belongs to
         if let id = s.representedObject as? String, let t = touchDevices().first(where: { $0.profile == id }) { activate(t) }
@@ -425,6 +603,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(FileManager.default.fileExists(atPath: logPath) ? url : url.deletingLastPathComponent())
     }
     @objc func openRepo(_ s: NSMenuItem) { NSWorkspace.shared.open(URL(string: repoURL)!) }
-    @objc func quit(_ s: NSMenuItem) { endGesture(); hidpi.tearDown(); log("quit from menu"); NSApp.terminate(nil) }
-    func applicationWillTerminate(_ notification: Notification) { hidpi.tearDown() }
+    @objc func quit(_ s: NSMenuItem) { endGesture(); btTrackpad.stop(); hidpi.tearDown(); log("quit from menu"); NSApp.terminate(nil) }
+    func applicationWillTerminate(_ notification: Notification) { btTrackpad.stop(); hidpi.tearDown() }
 }

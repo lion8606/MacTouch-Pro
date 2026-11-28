@@ -24,6 +24,7 @@ let logPath = NSHomeDirectory() + "/Library/Logs/MacTouch.log"
 func logToFileIfDetached() {
     var st = stat()
     guard isatty(1) == 0, fstat(1, &st) == 0, st.st_mode & S_IFMT == S_IFCHR else { return }
+    try? FileManager.default.createDirectory(atPath: (logPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
     freopen(logPath, "a", stdout); freopen(logPath, "a", stderr)
     setvbuf(stdout, nil, _IOLBF, 0)
 }

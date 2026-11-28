@@ -20,6 +20,21 @@ func printCheck() -> Never {
               + (t.display.map { "\(displayName($0)) (\($0))" } ?? "not paired or not connected"))
     }
     if touchDevices().isEmpty { print("  none") }
+    print("bluetooth trackpad (HID):")
+    let btMgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    IOHIDManagerSetDeviceMatching(btMgr, [
+        kIOHIDVendorIDKey as String: BluetoothTrackpadEngine.vendorID,
+        kIOHIDProductIDKey as String: BluetoothTrackpadEngine.productID,
+        kIOHIDProductKey as String: BluetoothTrackpadEngine.productName,
+    ] as CFDictionary)
+    let btDevs = (IOHIDManagerCopyDevices(btMgr) as? Set<IOHIDDevice>) ?? []
+    if btDevs.isEmpty {
+        print("  none (\(BluetoothTrackpadEngine.productName) not connected)")
+    } else {
+        for _ in btDevs {
+            print("  \(BluetoothTrackpadEngine.productName) (\(String(format: "%04x:%04x", BluetoothTrackpadEngine.vendorID, BluetoothTrackpadEngine.productID))): connected, enabled=\(btTrackpad.config.enabled)")
+        }
+    }
     // Known controllers, also those whose interfaces have no driver (not visible to the HID manager).
     var connectedIDs = Set<USBID>(), it: io_iterator_t = 0
     IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it)

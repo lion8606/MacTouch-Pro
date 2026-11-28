@@ -110,6 +110,7 @@ let defaults = UserDefaults.standard
 func resetSettings() -> Never {
     for o in options { defaults.removeObject(forKey: o.key) }
     for k in ["paused", "previousCal", "keyboardPositions", "screens"] { defaults.removeObject(forKey: k) }
+    for k in defaults.dictionaryRepresentation().keys where k.hasPrefix("bt_") { defaults.removeObject(forKey: k) }
     print("settings reset")
     exit(0)
 }

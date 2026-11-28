@@ -83,6 +83,7 @@ var lastHardwareKeyTime = 0.0, lastTapTargetPt = CGPoint.zero
 
 func hardwareKeyPressed() {
     lastHardwareKeyTime = now()
+    btTrackpad.notifyExternalKeyPress()
     if cfg.smartKeyboard && (autoTurnedOn || autoExpanded) {
         if autoTurnedOn {
             setKeyboard(false, "hardware keyboard typed")
