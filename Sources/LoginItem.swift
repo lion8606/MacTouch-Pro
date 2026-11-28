@@ -87,6 +87,10 @@ func ensureSingleInstance() {
     log("\(takeover ? "taking over from" : "replacing") the MacTouch already running (pid \(others.map { String($0.processIdentifier) }.joined(separator: ", ")))")
     if !takeover { others.forEach { $0.terminate() } }
     // Wait for it to let go of the touch screens it took.
+    // Poll via kill(pid, 0) because NSRunningApplication.isTerminated does not refresh before NSApp.run().
+    let pids = others.map(\.processIdentifier)
     let deadline = Date().addingTimeInterval(takeover ? 10 : 3)
-    while others.contains(where: { !$0.isTerminated }) && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+    while pids.contains(where: { kill($0, 0) == 0 }) && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
 }

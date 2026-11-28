@@ -107,8 +107,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard imGranted else {
             log("Input Monitoring missing (iohid=\(imAccess.rawValue) cg=\(cgListen)); enable MacTouch in System Settings > Privacy & Security > Input Monitoring")
             if !args.contains("--no-im-prompt") {
-                _ = CGRequestListenEventAccess()
-                _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    self.requestInputMonitoringRegistration()
+                    // Also register Accessibility right away on a fresh Mac so the user can toggle both in one visit.
+                    if !probe && !AXIsProcessTrusted() {
+                        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+                    }
+                }
             }
             Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { _ in restartProcess(noIMPrompt: true) }
             return
@@ -598,9 +603,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let id = s.representedObject as? String
         if let p = previousCal(id) { setCalibration(p, profile: id) }
     }
-    @objc func openInputMonitoringSettings(_ s: NSMenuItem) {
+    /// Explicitly triggers TCC kTCCServiceListenEvent registration via CoreGraphics + IOKit + live probes
+    /// so macOS 15/26/27 populates MacTouch in System Settings > Privacy & Security > Input Monitoring.
+    func requestInputMonitoringRegistration() {
         _ = CGRequestListenEventAccess()
         _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+
+        // Probe a listenOnly keyDown CGEventTap (forces WindowServer -> tccd ListenEvent registration).
+        let keyMask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        let dummyTapCB: CGEventTapCallBack = { _, _, event, _ in Unmanaged.passUnretained(event) }
+        if let probeTap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                            eventsOfInterest: keyMask, callback: dummyTapCB, userInfo: nil) {
+            CGEvent.tapEnable(tap: probeTap, enable: false)
+            CFMachPortInvalidate(probeTap)
+        }
+
+        // Probe a keyboard-matching IOHIDManager open (forces IOKit -> tccd ListenEvent registration even with no USB touchscreen).
+        let kbMgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(kbMgr, [
+            kIOHIDDeviceUsagePageKey as String: 0x01,
+            kIOHIDDeviceUsageKey as String: 0x06,
+        ] as CFDictionary)
+        let r = IOHIDManagerOpen(kbMgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        if r == kIOReturnSuccess {
+            IOHIDManagerClose(kbMgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+    }
+
+    @objc func openInputMonitoringSettings(_ s: NSMenuItem) {
+        requestInputMonitoringRegistration()
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(u) }
     }
     @objc func openAccessibilitySettings(_ s: NSMenuItem) {
